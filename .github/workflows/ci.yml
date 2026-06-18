@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        run: pytest -q --junitxml=report.xml | tee test.log
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence
+          path: |
+            report.xml
+            test.log
+
+  notify-uipath:
+    needs: test
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send failure payload to UiPath
+        env:
+          UIPATH_TRIGGER_URL: ${{ secrets.UIPATH_TRIGGER_URL }}
+        run: |
+          cat > payload.json <<'JSON'
+          {
+            "repo": "${{ github.repository }}",
+            "run_id": "${{ github.run_id }}",
+            "run_number": "${{ github.run_number }}",
+            "sha": "${{ github.sha }}",
+            "actor": "${{ github.actor }}",
+            "artifact_name": "test-evidence"
+          }
+          JSON
+
+          curl -X POST "$UIPATH_TRIGGER_URL" \
+            -H "Content-Type: application/json" \
+            --data @payload.json
