@@ -1,0 +1,121 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        run: |
+          pytest -q --junitxml=report.xml 2>&1 | tee test.log
+          # Preserve exit code for failure detection
+          exit ${PIPESTATUS[0]}
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence
+          path: |
+            report.xml
+            test.log
+          retention-days: 7
+
+  notify-uipath:
+    needs: test
+    if: failure()
+    runs-on: ubuntu-latest
+    env:
+      UIPATH_TRIGGER_URL: ${{ secrets.UIPATH_TRIGGER_URL }}
+    steps:
+      - name: Download evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: test-evidence
+
+      - name: Extract PR info
+        id: pr
+        run: |
+          # Extract PR number from refs/pull/NUM/merge format
+          if [[ "${{ github.ref }}" == refs/pull/* ]]; then
+            PR_NUM=$(echo "${{ github.ref }}" | sed 's|refs/pull/\([0-9]*\)/merge|\1|')
+            echo "number=$PR_NUM" >> $GITHUB_OUTPUT
+            echo "branch=${{ github.head_ref }}" >> $GITHUB_OUTPUT
+          else
+            echo "number=" >> $GITHUB_OUTPUT
+            echo "branch=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Get PR title
+        if: steps.pr.outputs.number != ''
+        id: pr_title
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TITLE=$(gh pr view ${{ steps.pr.outputs.number }} --json title -q .title 2>/dev/null || echo "")
+          echo "title=$TITLE" >> $GITHUB_OUTPUT
+
+      - name: Send failure payload to UiPath
+        run: |
+          # Read test log, truncate to 50KB to avoid payload limits
+          LOG_CONTENT=$(head -c 50000 test.log 2>/dev/null || echo "Could not read test.log")
+          
+          # Escape for JSON
+          LOG_JSON=$(echo "$LOG_CONTENT" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read()))')
+          
+          cat > payload.json << ENDJSON
+          {
+            "repo": "${{ github.repository }}",
+            "run_id": "${{ github.run_id }}",
+            "run_number": "${{ github.run_number }}",
+            "sha": "${{ github.sha }}",
+            "actor": "${{ github.actor }}",
+            "artifact_name": "test-evidence",
+            "log_text": ${LOG_JSON},
+            "pr_number": ${{ steps.pr.outputs.number || 'null' }},
+            "pr_title": "${{ steps.pr_title.outputs.title }}",
+            "pr_branch": "${{ steps.pr.outputs.branch }}"
+          }
+          ENDJSON
+
+          # Validate JSON
+          python3 -m json.tool payload.json > /dev/null || {
+            echo "::error::Failed to generate valid JSON payload"
+            exit 1
+          }
+
+          # Only send if URL is configured
+          if [ -z "$UIPATH_TRIGGER_URL" ]; then
+            echo "::warning::UIPATH_TRIGGER_URL not set — skipping notification"
+            exit 0
+          fi
+
+          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "$UIPATH_TRIGGER_URL" \
+            -H "Content-Type: application/json" \
+            --data @payload.json)
+          
+          HTTP_CODE=$(echo "$RESPONSE" | tail -1)
+          BODY=$(echo "$RESPONSE" | sed '$d')
+          
+          if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
+            echo "::notice::UiPath notified successfully (HTTP $HTTP_CODE)"
+          else
+            echo "::error::UiPath notification failed (HTTP $HTTP_CODE): $BODY"
+            # Don't fail the workflow — this is a notification, not a gate
+          fi
